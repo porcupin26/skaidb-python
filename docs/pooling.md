@@ -155,17 +155,20 @@ A pooled connection reaches each borrower in the pool's own session state:
 - in the pool's database — `database="app"` hands every connection out in
   `app`; a pool made without `database=` hands it out in `default`, the
   database every new connection starts in;
-- with no consistency override (`SET CONSISTENCY`) and no scan budget (`SET
-  SCAN BUDGET`) of an earlier borrower;
+- with no consistency override (`SET CONSISTENCY`), no scan budget (`SET
+  SCAN BUDGET`) and no search wait (`SET SEARCH WAIT`) of an earlier
+  borrower;
 - with no transaction open.
 
 A borrower may change all of it on its checkout — `USE other`, `SET SCAN
-BUDGET ROWS 1000`, `SET CONSISTENCY ALL`, `BEGIN` — and it holds for that
-checkout, across a re-dial too. When the connection comes back, the pool
-puts back what the borrower changed before anyone else can get it:
-`ROLLBACK` for a transaction left open, `USE` for the database, `SET SCAN
-BUDGET DEFAULT`, `SET CONSISTENCY DEFAULT`. Only the ones that are needed
-are sent, so a borrower that changed nothing costs no round trip. If one of
+BUDGET ROWS 1000`, `SET SEARCH WAIT ON` (or `conn.set_search_wait(True)`),
+`SET CONSISTENCY ALL`, `BEGIN` — and it holds for that checkout, across a
+re-dial too. When the connection comes back, the pool puts back what the
+borrower changed before anyone else can get it: `ROLLBACK` for a transaction
+left open, `USE` for the database, `SET SCAN BUDGET DEFAULT`, `SET SEARCH
+WAIT DEFAULT`, `SET CONSISTENCY DEFAULT`. Only the ones that are needed are
+sent, so a borrower that changed nothing — or turned the search wait on and
+off again — costs no round trip. If one of
 them fails, the connection is closed instead of pooled, and the next
 checkout uses another.
 

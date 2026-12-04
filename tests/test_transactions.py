@@ -107,7 +107,9 @@ class Server:
     answered with success named, None on a session that entered none — and
     `ran_under` with the session's settings: the level of the last `SET
     CONSISTENCY` and the limits of the last `SET SCAN BUDGET` answered with
-    success, None for one never set or cleared with `DEFAULT`.
+    success, None for one never set or cleared with `DEFAULT`; `ran_waiting`
+    with its search wait: "ON" after a `SET SEARCH WAIT ON` answered with
+    success, None for one never set or cleared with `OFF` or `DEFAULT`.
     `restart()` closes every open connection, as a restarting server does.
     `discarded(n)` is what connection `n` received after the server
     half-closed it (`Then`). With `tls=True` every connection is wrapped in
@@ -142,6 +144,7 @@ class Server:
         self.log = []
         self.ran_in = []
         self.ran_under = []
+        self.ran_waiting = []
         self.ops = []
         self.bound = []
         self.unknown_ids = []
@@ -270,7 +273,7 @@ class Server:
     def _serve(self, conn, number):
         prepared = {}  # this connection's prepared statements, by slot
         database = None  # the session's database
-        settings = {"CONSISTENCY": None, "SCAN BUDGET": None}  # and its settings
+        settings = {"CONSISTENCY": None, "SCAN BUDGET": None, "SEARCH WAIT": None}  # and its settings
         while True:
             req = _read_frame(conn)
             if req is None:  # the client closed the connection
@@ -320,6 +323,7 @@ class Server:
                     self.log.append((number, sql))
                     self.ran_in.append((database, sql))
                     self.ran_under.append((settings["CONSISTENCY"], settings["SCAN BUDGET"], sql))
+                    self.ran_waiting.append((settings["SEARCH WAIT"], sql))
                     self.ops.append((op, sql))
                     if op == skaidb._OP_EXECUTE:
                         self.bound.append((sql, self._params(req)))
@@ -334,7 +338,8 @@ class Server:
                 if setting and reply == _DDL:
                     kind = " ".join(setting.group(1).upper().split())
                     value = " ".join(setting.group(2).upper().split())
-                    settings[kind] = None if value == "DEFAULT" else value
+                    off = ("DEFAULT", "OFF") if kind == "SEARCH WAIT" else ("DEFAULT",)
+                    settings[kind] = None if value in off else value
             if isinstance(reply, Late):
                 time.sleep(reply.delay)
                 reply = reply.reply
@@ -432,10 +437,11 @@ _USE = re.compile(
 )
 
 
-# What it reads as `SET CONSISTENCY <level>` or `SET SCAN BUDGET <limits>`:
-# the setting (group 1) and what it is set to (group 2).
+# What it reads as `SET CONSISTENCY <level>`, `SET SCAN BUDGET <limits>` or
+# `SET SEARCH WAIT <ON|OFF|DEFAULT>`: the setting (group 1) and what it is
+# set to (group 2).
 _SET = re.compile(
-    r"\s*SET\s+(CONSISTENCY|SCAN\s+BUDGET)\s+(.*?)\s*;?\s*\Z", re.IGNORECASE | re.DOTALL
+    r"\s*SET\s+(CONSISTENCY|SCAN\s+BUDGET|SEARCH\s+WAIT)\s+(.*?)\s*;?\s*\Z", re.IGNORECASE | re.DOTALL
 )
 
 

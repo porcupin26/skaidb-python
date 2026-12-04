@@ -4,6 +4,28 @@ All notable changes to the skaidb Python driver. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **`SET SEARCH WAIT` is session state the connection keeps, and
+  `conn.set_search_wait(on)` sends it.** With `SET SEARCH WAIT ON` an
+  `INSERT`, `UPDATE` or `DELETE` outside a transaction is answered only once
+  its rows are searchable, so a search right after the write finds them; a
+  write whose wait fell short raises `ProgrammingError` (`cluster error:
+  search wait not met: the write is applied, but …`) — the write is applied.
+  The connection notes the last `SET SEARCH WAIT ON` the server accepted,
+  whichever way it was sent; `SET SEARCH WAIT OFF` and `SET SEARCH WAIT
+  DEFAULT` clear the note and a refused one changes nothing. A new
+  connection gets it back after the database, the consistency override and
+  the scan budget, before the statement; refused there, the statement fails
+  with that error. A `SET SEARCH WAIT` lost with its connection is sent
+  again on the new one. `conn.set_search_wait(True)` sends `SET SEARCH WAIT
+  ON` and `conn.set_search_wait(False)` `SET SEARCH WAIT DEFAULT`: the method
+  and the statement are one setting. A pool puts a borrower's search wait
+  back with `SET SEARCH WAIT DEFAULT` (after `SET SCAN BUDGET DEFAULT`,
+  before `SET CONSISTENCY DEFAULT`) when its connection comes back; a
+  borrower that turned it on and off again costs no round trip.
+
 ## [1.5.2] - 2026-11-16
 
 ### Fixed

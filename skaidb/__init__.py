@@ -598,6 +598,9 @@ def _session_statement(sql: str) -> "tuple[str, str | None] | None":
       statement, comments and the trailing ``;`` stripped, to send again;
       None when the level is ``DEFAULT``, which clears the override;
     * ``("scan_budget", text)`` — ``SET SCAN BUDGET …``, the same way;
+    * ``("search_wait", text)`` — ``SET SEARCH WAIT …``, the same way,
+      except that ``OFF`` clears it as ``DEFAULT`` does: only ``ON`` is a
+      setting to send again;
     * ``("begin", None)`` — a statement whose first word is ``BEGIN``
       (``BEGIN``, ``BEGIN TRANSACTION``, ``BEGIN ATOMIC …``): it opens a
       transaction, which lives on the connection too (rule 7);
@@ -633,6 +636,10 @@ def _session_statement(sql: str) -> "tuple[str, str | None] | None":
         kind, level = "consistency", words[2:3]
     elif words[:3] == ["SET", "SCAN", "BUDGET"]:
         kind, level = "scan_budget", words[3:4]
+    elif words[:3] == ["SET", "SEARCH", "WAIT"]:
+        kind, level = "search_wait", words[3:4]
+        if level == ["OFF"]:  # off is the session's default state
+            level = ["DEFAULT"]
     else:
         return None
     if ";" in text:  # more than one statement
@@ -705,6 +712,7 @@ class Connection:
     _database = None
     _session_consistency = None
     _session_scan_budget = None
+    _session_search_wait = None
     # Per thread (`_span`): the part of the session's state the statement
     # this thread is running sets itself (`_statement`), and whether a dial
     # made for it left that part out (`_restore_session`). A connection
@@ -775,13 +783,16 @@ class Connection:
         # it before anything else is sent — a new session starts in none.
         self._database = database
         # The session's other settings, noted the same way: the last
-        # `SET CONSISTENCY …` and the last `SET SCAN BUDGET …` the server
-        # accepted, as the statement to send again on every dial; None when
-        # there is none, or once `… DEFAULT` cleared it. A new session has
-        # neither: without the note a statement after a re-dial would read
-        # at another consistency, or past the limit the application set.
+        # `SET CONSISTENCY …`, the last `SET SCAN BUDGET …` and the last
+        # `SET SEARCH WAIT ON` the server accepted, as the statement to send
+        # again on every dial; None when there is none, or once `… DEFAULT`
+        # (or `SET SEARCH WAIT OFF`) cleared it. A new session has none of
+        # them: without the note a statement after a re-dial would read at
+        # another consistency, past the limit the application set, or answer
+        # a write before its rows are searchable.
         self._session_consistency: "str | None" = None
         self._session_scan_budget: "str | None" = None
+        self._session_search_wait: "str | None" = None
         # And a transaction, which is not put back: a connection lost while
         # one is open is not replaced until the application has ended it
         # (`_lost_before`).
@@ -795,7 +806,8 @@ class Connection:
     def _open(self) -> None:
         """Dial the endpoints in order until one connects and authenticates,
         then put the session's state back (`_restore_session`): its
-        database, its consistency override, its scan budget. Raises
+        database, its consistency override, its scan budget, its search
+        wait. Raises
         ``OperationalError`` if no endpoint is reachable.
 
         A dial that does not finish leaves the connection broken, with no
@@ -915,8 +927,8 @@ class Connection:
     def _restore_session(self) -> None:
         """Put the state of the session back on a connection just dialed,
         before anything else is sent on it: the database, then the noted
-        `SET CONSISTENCY`, then the noted `SET SCAN BUDGET` — each only if
-        there is one. A statement the server refuses here is raised, and
+        `SET CONSISTENCY`, then the noted `SET SCAN BUDGET`, then the noted
+        `SET SEARCH WAIT` — each only if there is one. A statement the server refuses here is raised, and
         the dial has not finished (`_open`): no statement runs in another
         database, or under other settings, than the application set.
 
@@ -936,6 +948,7 @@ class Connection:
         for kind, setting in (
             ("consistency", self._session_consistency),
             ("scan_budget", self._session_scan_budget),
+            ("search_wait", self._session_search_wait),
         ):
             if setting is None:
                 continue
@@ -1140,7 +1153,7 @@ class Connection:
         not after it failed.
 
         A statement that sets part of the session's state itself — a `USE`,
-        a `SET CONSISTENCY`, a `SET SCAN BUDGET` — says so for the dials
+        a `SET CONSISTENCY`, a `SET SCAN BUDGET`, a `SET SEARCH WAIT` — says so for the dials
         made on its behalf, which then leave that part alone
         (`_restore_session`). If such a dial happened and the statement
         was not answered with success, the new session has neither the old
@@ -1429,6 +1442,8 @@ class Connection:
             self._session_consistency = value
         elif kind == "scan_budget":
             self._session_scan_budget = value
+        elif kind == "search_wait":
+            self._session_search_wait = value
 
     def _check_ready(self) -> None:
         """Refuse to start a request on a connection that cannot carry one.
@@ -1771,6 +1786,23 @@ class Connection:
         cur = self.cursor()
         cur.execute(sql, params)
         return cur
+
+    def set_search_wait(self, on: bool) -> None:
+        """Turn the session's search wait on or off: sends ``SET SEARCH WAIT
+        ON`` or ``SET SEARCH WAIT DEFAULT``.
+
+        With it on, an ``INSERT``, ``UPDATE`` or ``DELETE`` outside a
+        transaction is answered only once its rows are searchable — the
+        full-text search indexes committed on the members that hold them,
+        up to the statement timeout — so a search right after the write
+        finds them. A write whose wait fell short raises an error whose
+        message starts ``cluster error: search wait not met``; the write
+        itself is applied.
+
+        It and the statement are one setting: noted the same way, sent
+        again on every re-dial after the consistency override and the scan
+        budget, and put back by a pool when the connection comes back."""
+        self.execute("SET SEARCH WAIT ON" if on else "SET SEARCH WAIT DEFAULT")
 
     def transaction(
         self,
@@ -2341,8 +2373,9 @@ def connect(
     of connecting, so the session starts in the right database; the
     connection enters its database again on every re-dial — this one, or the
     one named by the last ``USE`` statement the server accepted — and sends
-    again the last ``SET CONSISTENCY`` and ``SET SCAN BUDGET`` statements
-    the server accepted, unless ``… DEFAULT`` cleared them. ``timeout`` is
+    again the last ``SET CONSISTENCY``, ``SET SCAN BUDGET`` and ``SET SEARCH
+    WAIT ON`` statements the server accepted, unless ``… DEFAULT`` (or ``SET
+    SEARCH WAIT OFF``) cleared them. ``timeout`` is
     the default for both dial and reads; ``connect_timeout`` / ``read_timeout``
     override each independently (a read timeout can then sit above the server's
     statement timeout without also slowing dial failures).
@@ -2583,10 +2616,11 @@ class ConnectionPool:
       0 (default) turns it off.
     * Every borrower gets a connection in the pool's own session state: in
       the pool's database — ``database`` (a :func:`connect` keyword), or
-      ``default`` without it — with no consistency override, no scan budget
-      and no transaction open. What a borrower changed with ``USE``, ``SET
-      CONSISTENCY``, ``SET SCAN BUDGET`` or ``BEGIN`` is put back when its
-      connection comes back, or the connection is closed.
+      ``default`` without it — with no consistency override, no scan budget,
+      no search wait and no transaction open. What a borrower changed with
+      ``USE``, ``SET CONSISTENCY``, ``SET SCAN BUDGET``, ``SET SEARCH WAIT``
+      or ``BEGIN`` is put back when its connection comes back, or the
+      connection is closed.
 
     Typical use::
 
@@ -2686,10 +2720,11 @@ class ConnectionPool:
         """Put a connection that comes back into the pool's own session
         state, so the next borrower gets it as a new connection would be:
         in the pool's database (its ``database=``, or ``default``, where
-        every session starts), under no consistency override and no scan
-        budget, with no transaction open. Only what the connection's notes
-        say its borrower changed is sent — ``ROLLBACK`` first, then ``USE``,
-        ``SET SCAN BUDGET DEFAULT``, ``SET CONSISTENCY DEFAULT`` — so a
+        every session starts), under no consistency override, no scan budget
+        and no search wait, with no transaction open. Only what the
+        connection's notes say its borrower changed is sent — ``ROLLBACK``
+        first, then ``USE``, ``SET SCAN BUDGET DEFAULT``, ``SET SEARCH WAIT
+        DEFAULT``, ``SET CONSISTENCY DEFAULT`` — so a
         borrower that changed nothing costs no round trip. The notes go
         with it: a re-dial for the next borrower restores the pool's state,
         not the last borrower's.
@@ -2706,6 +2741,8 @@ class ConnectionPool:
             conn._database = home
             if conn._session_scan_budget is not None:
                 conn._query("SET SCAN BUDGET DEFAULT", conn._consistency)
+            if conn._session_search_wait is not None:
+                conn._query("SET SEARCH WAIT DEFAULT", conn._consistency)
             if conn._session_consistency is not None:
                 conn._query("SET CONSISTENCY DEFAULT", conn._consistency)
         except Error:

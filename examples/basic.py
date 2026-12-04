@@ -31,4 +31,16 @@ with skaidb.connect(host=host, port=port, user=user, password=pw) as conn:
     cur.execute("SELECT id, name FROM people WHERE id IN (?) ORDER BY id", ([1, 3],))
     print("by ids:", cur.fetchall())
 
+    # A search right after a write: with the search wait on, the INSERT is
+    # answered only once its row is searchable, so the MATCH finds it. The
+    # connection keeps the setting across a re-dial; set_search_wait(False)
+    # (or `SET SEARCH WAIT DEFAULT`) turns it off.
+    cur.execute("CREATE SEARCH INDEX people_fts ON people (name)")
+    conn.set_search_wait(True)
+    cur.execute("INSERT INTO people (id, name, age) VALUES (?, ?, ?)", (4, "Grace", 85))
+    cur.execute("SELECT id, name FROM people WHERE MATCH(name, ?)", ("grace",))
+    print("searchable at once:", cur.fetchall())
+    conn.set_search_wait(False)
+
+    cur.execute("DROP SEARCH INDEX people_fts")
     cur.execute("DROP TABLE people")

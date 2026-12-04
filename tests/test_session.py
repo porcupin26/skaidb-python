@@ -1,8 +1,8 @@
 """A session's settings survive a re-dial.
 
 Besides its database, a session on the server carries a consistency
-override (`SET CONSISTENCY`) and a scan budget (`SET SCAN BUDGET`). A new
-connection has neither. So the driver notes the last of each the server
+override (`SET CONSISTENCY`), a scan budget (`SET SCAN BUDGET`) and a search
+wait (`SET SEARCH WAIT`). A new connection has none of them. So the driver notes the last of each the server
 answered with success and sends it again on every later dial, after the
 session database and before the statement — otherwise the statement after a
 member's restart reads at another consistency, or past the limit the
@@ -25,8 +25,10 @@ except ImportError:  # run as `python -m unittest tests.test_session`
 
 COUNT = "SELECT count(*) FROM notes"
 INSERT = "INSERT INTO notes (id, body) VALUES (?, ?)"
+INSERT_TEXT = "INSERT INTO notes (id, body) VALUES (1, 'x')"
 BUDGET = "SET SCAN BUDGET ROWS 1"
 ALL = "SET CONSISTENCY ALL"
+WAIT = "SET SEARCH WAIT ON"
 
 
 class SessionStatement(unittest.TestCase):
@@ -51,6 +53,16 @@ class SessionStatement(unittest.TestCase):
             ("SET SCAN BUDGET DEFAULT", ("scan_budget", None)),
             ("Set  Scan\nBudget  Default ;", ("scan_budget", None)),
             ("SET SCAN BUDGET -- lifted\n DEFAULT", ("scan_budget", None)),
+            ("SET SEARCH WAIT ON", ("search_wait", "SET SEARCH WAIT ON")),
+            ("set search wait on; -- writes answer once searchable", ("search_wait", "set search wait on")),
+            ("  Set\tSearch\n Wait  On ;", ("search_wait", "Set\tSearch\n Wait  On")),
+            ("SET SEARCH WAIT OFF", ("search_wait", None)),
+            ("set search wait off;", ("search_wait", None)),
+            ("SET SEARCH WAIT DEFAULT", ("search_wait", None)),
+            ("Set Search Wait -- back\n Default ;", ("search_wait", None)),
+            ("SET SEARCH WAIT ON; INSERT INTO notes VALUES (1)", None),
+            ("SET SEARCH", None),
+            ("SET SEARCHWAIT ON", None),
             # Not exactly one such statement: left alone.
             ("SET SCAN BUDGET ROWS 1; SELECT 1", None),
             ("SET CONSISTENCY ALL; SET SCAN BUDGET ROWS 1", None),
@@ -97,6 +109,12 @@ class _Case(unittest.TestCase):
         consistency, budget, last = self.server.ran_under[-1]
         self.assertEqual(last, sql)
         return (consistency, budget)
+
+    def waited(self, sql=COUNT):
+        """The search wait the last `sql` ran under: "ON" or None."""
+        wait, last = self.server.ran_waiting[-1]
+        self.assertEqual(last, sql)
+        return wait
 
 
 class AfterARedial(_Case):
@@ -266,6 +284,97 @@ class AfterARedial(_Case):
         self.assertEqual(self.ran_under(), (None, "ROWS 1"))
 
 
+class SearchWait(_Case):
+    """`SET SEARCH WAIT ON` is the session's too: a replaced connection gets
+    it back after the consistency override and the scan budget, `… OFF` and
+    `… DEFAULT` clear the note, and `set_search_wait()` and the statement
+    are one setting. Without it a write the application had asked to answer
+    once its rows are searchable answered at once after a member's restart,
+    and the search after it could miss them."""
+
+    def test_it_is_sent_again_after_the_other_settings(self):
+        conn = self.connect(database="app")
+        conn.execute("set search wait on; -- writes answer once searchable")
+        conn.execute(BUDGET)
+        conn.execute(ALL)
+        self.assertEqual(
+            self.lose_the_connection_then_run(conn, INSERT_TEXT),
+            ['USE "app"', ALL, BUDGET, "set search wait on", INSERT_TEXT],
+        )
+        self.assertEqual(self.waited(INSERT_TEXT), "ON", "the search wait was lost with the connection")
+        self.assertEqual(self.ran_under(INSERT_TEXT), ("ALL", "ROWS 1"))
+
+    def test_alone_it_is_the_only_setting_sent(self):
+        conn = self.connect()
+        conn.execute(WAIT)
+        self.server.restart()
+        conn.execute(INSERT, (1, "x"))
+        self.assertEqual(self.waited(INSERT), "ON")
+        self.assertEqual(self.ran_under(INSERT), (None, None))
+        self.assertEqual(self.server.log[-2:], [(2, WAIT), (2, INSERT)])
+
+    def test_off_and_default_clear_it(self):
+        for clear in ("SET SEARCH WAIT OFF", "set search wait default;"):
+            with self.subTest(clear):
+                conn = self.connect()
+                conn.execute(WAIT)
+                conn.execute(clear)
+                self.assertEqual(self.lose_the_connection_then_run(conn), [COUNT])
+                self.assertIsNone(self.waited())
+
+    def test_the_helper_and_the_statement_are_one_setting(self):
+        conn = self.connect()
+        conn.set_search_wait(True)
+        self.assertEqual(self.server.log[-1], (1, WAIT))
+        self.assertEqual(self.lose_the_connection_then_run(conn), [WAIT, COUNT])
+        self.assertEqual(self.waited(), "ON")
+        # The helper, cleared by the statement.
+        conn.execute("SET SEARCH WAIT DEFAULT")
+        self.assertEqual(self.lose_the_connection_then_run(conn), [COUNT])
+        # The statement, cleared by the helper.
+        conn.execute(WAIT)
+        conn.set_search_wait(False)
+        self.assertEqual(self.server.log[-1][1], "SET SEARCH WAIT DEFAULT")
+        self.assertEqual(self.lose_the_connection_then_run(conn), [COUNT])
+        self.assertIsNone(self.waited())
+
+    def test_a_refused_one_changes_nothing(self):
+        conn = self.connect()
+        self.server.on(WAIT, _f_error("SET SEARCH WAIT needs a driver connection"))
+        with self.assertRaises(skaidb.ProgrammingError):
+            conn.set_search_wait(True)
+        self.assertEqual(self.lose_the_connection_then_run(conn), [COUNT])
+        # Nor does a refused `OFF` clear one in force.
+        conn.execute(WAIT)
+        self.server.on("SET SEARCH WAIT OFF", _f_error("parse error"))
+        with self.assertRaises(skaidb.ProgrammingError):
+            conn.execute("SET SEARCH WAIT OFF")
+        self.assertEqual(self.lose_the_connection_then_run(conn), [WAIT, COUNT])
+
+    def test_one_lost_under_its_connection_is_sent_again(self):
+        # It sets the same state again: safe to repeat on the new one, and
+        # sent there once — the dial made for it leaves it to the statement.
+        conn = self.connect()
+        self.server.on(WAIT, DROP)
+        conn.execute(WAIT)
+        self.assertEqual(self.server.log, [(1, WAIT), (2, WAIT)])
+        conn.execute(COUNT)
+        self.assertEqual(self.waited(), "ON")
+        self.assertEqual(self.lose_the_connection_then_run(conn), [WAIT, COUNT])
+
+    def test_when_it_is_refused_on_a_new_connection_the_statement_fails(self):
+        conn = self.connect()
+        conn.execute(WAIT)
+        self.server.restart()
+        self.server.on(WAIT, _f_error("SET SEARCH WAIT is not available"))
+        with self.assertRaises(skaidb.ProgrammingError) as cm:
+            conn.execute(INSERT, (1, "x"))
+        self.assertIn("SET SEARCH WAIT is not available", str(cm.exception))
+        self.assertNotIn(INSERT, [sql for _, sql in self.server.ran_waiting])
+        conn.execute(INSERT, (1, "x"))
+        self.assertEqual(self.waited(INSERT), "ON")
+
+
 class Pooled(_Case):
     def pool(self, **kw):
         pool = skaidb.pool(**dict(_credentials(self.server), **kw))
@@ -293,7 +402,7 @@ class EveryBorrowerItsOwnSession(_Case):
     borrower can get it; a connection that cannot be put back is closed."""
 
     USE_DEFAULT = 'USE "default"'
-    RESET = ["SET SCAN BUDGET DEFAULT", "SET CONSISTENCY DEFAULT"]
+    RESET = ["SET SCAN BUDGET DEFAULT", "SET SEARCH WAIT DEFAULT", "SET CONSISTENCY DEFAULT"]
 
     def pool(self, **kw):
         kw.setdefault("maxsize", 1)  # every borrower gets the same connection
@@ -307,10 +416,12 @@ class EveryBorrowerItsOwnSession(_Case):
         with pool.connection() as conn:
             conn.execute("USE other")
             conn.execute(BUDGET)
+            conn.set_search_wait(True)
             conn.execute(ALL)
             conn.execute(COUNT)
             self.assertEqual(self.server.ran_in[-1], ("other", COUNT))
             self.assertEqual(self.ran_under(), ("ALL", "ROWS 1"))
+            self.assertEqual(self.waited(), "ON")
             return len(self.server.log)
 
     def test_the_next_borrower_gets_the_pools_state_not_the_last_borrowers(self):
@@ -324,6 +435,7 @@ class EveryBorrowerItsOwnSession(_Case):
                     conn.execute(COUNT)
                 self.assertEqual(self.server.ran_in[-1], (home, COUNT), "the last borrower's USE leaked")
                 self.assertEqual(self.ran_under(), (None, None), "the last borrower's settings leaked")
+                self.assertIsNone(self.waited(), "the last borrower's search wait leaked")
                 # On the same connection, put back before the statement.
                 self.assertEqual(
                     self.server.log[before:], [(1, use), *[(1, sql) for sql in self.RESET], (1, COUNT)]
@@ -341,6 +453,7 @@ class EveryBorrowerItsOwnSession(_Case):
                 with pool.connection() as conn:
                     self.assertEqual(self.lose_the_connection_then_run(conn), restored + [COUNT])
                     self.assertEqual(self.ran_under(), (None, None))
+                    self.assertIsNone(self.waited())
 
     def test_only_what_a_borrower_changed_is_put_back(self):
         pool = self.pool()
@@ -348,6 +461,10 @@ class EveryBorrowerItsOwnSession(_Case):
             (["USE other"], [self.USE_DEFAULT]),
             ([BUDGET], ["SET SCAN BUDGET DEFAULT"]),
             ([ALL], ["SET CONSISTENCY DEFAULT"]),
+            ([WAIT], ["SET SEARCH WAIT DEFAULT"]),
+            ([BUDGET, WAIT, ALL], self.RESET),
+            # On, then off again: nothing to put back.
+            ([WAIT, "SET SEARCH WAIT OFF"], []),
             # A borrower that put it back itself, or changed nothing, costs
             # no round trip.
             ([BUDGET, ALL, "SET SCAN BUDGET DEFAULT", "set consistency default;"], []),
@@ -361,6 +478,24 @@ class EveryBorrowerItsOwnSession(_Case):
                         conn.execute(sql, (1, "x") if sql == INSERT else None)
                     before = len(self.server.log)
                 self.assertEqual([sql for _, sql in self.server.log[before:]], put_back)
+        self.assertEqual(self.server.connections, 1)
+
+    def test_a_borrowers_search_wait_is_put_back_once(self):
+        pool = self.pool()
+        with pool.connection() as conn:
+            conn.set_search_wait(True)
+        with pool.connection() as conn:
+            conn.execute(COUNT)
+        self.assertEqual(
+            [sql for _, sql in self.server.log], [WAIT, "SET SEARCH WAIT DEFAULT", COUNT]
+        )
+        self.assertIsNone(self.waited())
+        # Turned on, then off again with the helper: no round trip.
+        with pool.connection() as conn:
+            conn.set_search_wait(True)
+            conn.set_search_wait(False)
+            before = len(self.server.log)
+        self.assertEqual(self.server.log[before:], [])
         self.assertEqual(self.server.connections, 1)
 
     def test_a_pool_with_a_database_leaves_a_borrower_that_stayed_in_it_alone(self):
@@ -395,6 +530,7 @@ class EveryBorrowerItsOwnSession(_Case):
         for refused, change in (
             ("SET CONSISTENCY DEFAULT", ALL),
             ("SET SCAN BUDGET DEFAULT", BUDGET),
+            ("SET SEARCH WAIT DEFAULT", WAIT),
             (self.USE_DEFAULT, "USE other"),
             ("ROLLBACK", "BEGIN"),
         ):

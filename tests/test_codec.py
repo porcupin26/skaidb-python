@@ -213,6 +213,7 @@ class _FakeConn:
     _database = None
     _session_consistency = None
     _session_scan_budget = None
+    _session_search_wait = None
     _txn_noted = False
 
     def __init__(self, endpoint):

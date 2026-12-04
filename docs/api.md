@@ -209,7 +209,8 @@ until the application has ended that transaction.
 ### Session state
 
 A session on the server starts in no database (a bare table name resolves in
-the default one), with no consistency override and no scan budget. The
+the default one), with no consistency override, no scan budget and no
+search wait. The
 connection keeps a note of each, and every later dial (`reconnect()`, or the
 automatic reconnect) puts them back before anything else is sent — in this
 order:
@@ -219,6 +220,7 @@ order:
 | the database | the `database` given to `connect()`, then the last `USE [DATABASE] <name>` the server answered with success | `USE "<name>"` |
 | the consistency override | the last `SET CONSISTENCY …` answered with success; cleared by `SET CONSISTENCY DEFAULT` (server >= 0.349) | the statement, as it was sent |
 | the scan budget | the last `SET SCAN BUDGET …` answered with success; cleared by `SET SCAN BUDGET DEFAULT` | the statement, as it was sent |
+| the search wait | the last `SET SEARCH WAIT ON` answered with success; cleared by `SET SEARCH WAIT OFF` or `SET SEARCH WAIT DEFAULT` | the statement, as it was sent |
 
 A statement is noted whichever way it was sent — `execute()`, a cursor,
 `executemany()` or `stream()` — when it is exactly one such statement:
@@ -233,20 +235,40 @@ and the connection keeps the notes it has.
 When a statement that puts the state back is refused on the new connection,
 the statement that needed the connection fails with the server's error
 (`ProgrammingError`) and the connection stays broken: it never runs in
-another database, at another consistency or without its scan limit.
+another database, at another consistency, without its scan limit or without
+its search wait.
 
 One exception keeps a session from being held hostage by its own state. When
 the statement that makes the driver dial is itself a `USE`, the new
 connection does not first enter the database that statement leaves — it may
 have been dropped meanwhile, and then no statement could ever succeed, that
 `USE` included. The noted settings are sent, then the `USE`; its answer
-decides the session database as always. The same for a `SET CONSISTENCY` or
-`SET SCAN BUDGET` and the setting it replaces. If the statement is then
+decides the session database as always. The same for a `SET CONSISTENCY`,
+`SET SCAN BUDGET` or `SET SEARCH WAIT` and the setting it replaces. If the statement is then
 refused, the connection is marked broken rather than left in the default
 database.
 
 A [pool](#connectionpool-and-pool) hands every borrower a connection in the
 pool's own session state, whatever the last borrower set.
+
+#### `set_search_wait()`
+
+```python
+Connection.set_search_wait(on: bool) -> None
+```
+
+Sends `SET SEARCH WAIT ON` (`on=True`) or `SET SEARCH WAIT DEFAULT`
+(`on=False`); it and the statement are one setting, noted and put back as
+the table above says. With it on, an `INSERT`, `UPDATE` or `DELETE` outside
+a transaction is answered only once its rows are searchable — the full-text
+search indexes committed on the members that hold them, up to the statement
+timeout — so a search right after the write finds them. A write whose wait
+fell short raises `ProgrammingError` with a message that starts `cluster
+error: search wait not met: the write is applied, but …`: the write is
+applied, only the wait was not met. A `SET SEARCH WAIT` lost with its
+connection is sent again on the new one by the automatic reconnect: it sets
+the same state again. A server that refuses the statement raises its error,
+and nothing is noted.
 
 ### Transactions
 
@@ -492,10 +514,11 @@ included — and returns the connection to the pool; `attempts < 1` raises
 
 Every borrower gets a connection in the pool's own
 [session state](#session-state): in the pool's database (`database=`, or
-`default` without it), with no consistency override, no scan budget and no
-transaction open. `putconn()` puts back what the connection's notes say its
-borrower changed — `ROLLBACK`, `USE`, `SET SCAN BUDGET DEFAULT`, `SET
-CONSISTENCY DEFAULT`, only the ones needed — and closes the connection
+`default` without it), with no consistency override, no scan budget, no
+search wait and no transaction open. `putconn()` puts back what the
+connection's notes say its borrower changed — `ROLLBACK`, `USE`, `SET SCAN
+BUDGET DEFAULT`, `SET SEARCH WAIT DEFAULT`, `SET CONSISTENCY DEFAULT`, only
+the ones needed — and closes the connection
 instead of pooling it if one of them fails. `getconn()` does not hand out a
 connection its member closed while it sat idle. See [pooling.md](pooling.md).
 

@@ -118,7 +118,8 @@ that just failed; a connection already broken re-dials before its next
 statement. Prepared statements are re-prepared on the new connection, so
 `executemany` survives a failover too, and the new connection gets the
 [session state](#session-state) of the old one — its database, its
-consistency override, its scan budget — before anything else is sent.
+consistency override, its scan budget, its search wait — before anything
+else is sent.
 
 A connection the server closed while it sat **idle** — a restart, a
 failover, an idle timeout — costs no statement at all: before a statement's
@@ -147,7 +148,7 @@ signed the certificate.
 ### Session state
 
 A session on the server carries state beyond its statements: the database it
-is in, a consistency override and a scan budget. All of it lives on the
+is in, a consistency override, a scan budget and a search wait. All of it lives on the
 connection, and a new connection has none — so the driver notes what the
 server accepted and puts it back on every re-dial, before anything else is
 sent.
@@ -157,6 +158,7 @@ conn = skaidb.connect(host="db1", database="app")
 conn.execute("USE archive")              # the connection is in `archive` from here on
 conn.execute("SET CONSISTENCY ALL")      # every statement runs at ALL …
 conn.execute("SET SCAN BUDGET ROWS 5000")  # … and may examine 5000 rows at most
+conn.set_search_wait(True)               # writes answer once their rows are searchable
 ```
 
 - **The database** — the one given to `connect()`, then the one named by the
@@ -167,14 +169,35 @@ conn.execute("SET SCAN BUDGET ROWS 5000")  # … and may examine 5000 rows at mo
   accepted; `SET CONSISTENCY DEFAULT` (server >= 0.349) clears it.
 - **`SET SCAN BUDGET …`** — the last one the server accepted; `SET SCAN
   BUDGET DEFAULT` clears it.
+- **`SET SEARCH WAIT ON`** — the last one the server accepted; `SET SEARCH
+  WAIT OFF` or `SET SEARCH WAIT DEFAULT` clears it. `conn.set_search_wait(True)`
+  sends `SET SEARCH WAIT ON` and `conn.set_search_wait(False)` sends `SET
+  SEARCH WAIT DEFAULT`: the method and the statement are one setting.
 
 Each is read when it is exactly one statement, in any letter case, with an
 optional trailing `;` — `--` comments around it are skipped, as the server
 skips them. After a re-dial the new connection enters the database, then
-gets the consistency override, then the scan budget. If one of them is
-refused there, the statement fails with that error and the connection stays
-broken: nothing runs in another database, at another consistency or past the
-limit you set.
+gets the consistency override, then the scan budget, then the search wait.
+If one of them is refused there, the statement fails with that error and the
+connection stays broken: nothing runs in another database, at another
+consistency, past the limit you set or without the search wait.
+
+**Search wait.** With it on, an `INSERT`, `UPDATE` or `DELETE` outside a
+transaction is answered only once its rows are searchable — the full-text
+search indexes committed on the members that hold them, up to the statement
+timeout — so a search right after the write finds them:
+
+```python
+conn.set_search_wait(True)
+conn.execute("INSERT INTO docs (id, body) VALUES (?, ?)", (1, "rolling restart notes"))
+rows = conn.execute("SELECT id FROM docs WHERE MATCH(body, 'restart')").fetchall()
+```
+
+A write whose wait fell short raises `ProgrammingError` with a message that
+starts `cluster error: search wait not met: the write is applied, but …` —
+the write is applied; only the wait was not met. A `SET SEARCH WAIT` lost
+with its connection is sent again on the new one, like any other statement:
+it sets the same state again.
 
 A `USE` is never held up by the database it leaves: when the statement that
 re-dials is itself a `USE` (or a `SET` that replaces a setting), the driver
@@ -419,9 +442,9 @@ returned connection beyond `maxsize` is closed. Connections are validated with
 an undrained stream, or closed by its member while it sat idle, is closed
 and replaced transparently. Every borrower gets a connection in the pool's
 own [session state](#session-state): in the pool's database (`database=`, or
-`default` without it), with no consistency override, no scan budget and no
-transaction open — what a borrower changed is put back when its connection
-comes back. Details:
+`default` without it), with no consistency override, no scan budget, no
+search wait and no transaction open — what a borrower changed is put back
+when its connection comes back. Details:
 [docs/pooling.md](https://github.com/porcupin26/skaidb-python/blob/main/docs/pooling.md).
 
 ## Streams (`CREATE STREAM`)
