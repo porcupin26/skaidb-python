@@ -173,6 +173,11 @@ conn.set_search_wait(True)               # writes answer once their rows are sea
   WAIT OFF` or `SET SEARCH WAIT DEFAULT` clears it. `conn.set_search_wait(True)`
   sends `SET SEARCH WAIT ON` and `conn.set_search_wait(False)` sends `SET
   SEARCH WAIT DEFAULT`: the method and the statement are one setting.
+  It has no effect inside a transaction: neither the transaction's writes
+  nor its `COMMIT` wait. Turn it on only once every member of the cluster
+  runs a skaidb release that knows `SET SEARCH WAIT`: it is sent again on a
+  re-dialled connection, and a member of an earlier release refuses it —
+  and with it every statement after it on that connection.
 
 Each is read when it is exactly one statement, in any letter case, with an
 optional trailing `;` — `--` comments around it are skipped, as the server
