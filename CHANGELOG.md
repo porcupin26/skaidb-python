@@ -6,6 +6,8 @@ All notable changes to the skaidb Python driver. The format follows
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-07
+
 ### Added
 - **`SET SEARCH WAIT` is session state the connection keeps, and
   `conn.set_search_wait(on)` sends it.** With `SET SEARCH WAIT ON` an

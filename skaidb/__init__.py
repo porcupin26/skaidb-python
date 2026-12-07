@@ -45,7 +45,7 @@ _T = TypeVar("_T")
 # the fallback for running straight from a source checkout that was never
 # installed (tests/test_version.py keeps it equal to pyproject.toml). The
 # server records it in its `drivers` table via the Hello frame.
-_FALLBACK_VERSION = "1.5.2"
+_FALLBACK_VERSION = "1.6.0"
 
 
 def _detect_version() -> str:

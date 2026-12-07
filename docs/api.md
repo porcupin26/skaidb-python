@@ -19,7 +19,7 @@ Contents: [module globals](#module-globals) · [`connect()`](#connect) ·
 | `apilevel` | `"2.0"` | DB-API level |
 | `threadsafety` | `1` | threads may share the module, not connections |
 | `paramstyle` | `"qmark"` | `?` placeholders, positional |
-| `__version__` | e.g. `"1.5.2"` | the installed package version (read from distribution metadata; falls back to the in-module literal when running from an uninstalled checkout). Reported to the server in the Hello frame. |
+| `__version__` | e.g. `"1.6.0"` | the installed package version (read from distribution metadata; falls back to the in-module literal when running from an uninstalled checkout). Reported to the server in the Hello frame. |
 
 ## `connect()`
 
