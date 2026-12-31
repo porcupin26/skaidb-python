@@ -1,0 +1,51 @@
+not_ready	unsupported: search index 'z' is not served yet: this member is confirming at start-up whether it is resyncing — retry shortly
+applied	cluster error: CAS applied; replicated to 2/3 replicas (ALL not met)
+outcome_unknown	cluster error: write outcome unknown: an UPDATE of the same row was under way
+read_quorum	cluster error: the members do not have the same rows for this search yet
+partial_write	cluster error: CAS partial outcome: 1 rows committed, then CAS outcome unknown: x
+read_quorum	cluster error: read quorum not met: transaction conflict: fake
+outcome_unknown	cluster error: CAS outcome unknown: a proposal may still commit
+outcome_unknown	cluster error: COMMIT outcome unknown: may have been applied
+outcome_unknown	cluster error: write quorum not met: 0/2 acks
+transaction_conflict	transaction conflict: changed after BEGIN
+partial_write	cluster error: CAS partial outcome: 2 rows committed, then read quorum not met
+under_replicated	cluster error: write quorum not met: 1/2 acks
+partial_write	check violation: constraint x; rows of this statement that were written before that and stay: 3
+partial_write	batch row 1: unique violation: index x (1 rows applied before it)
+check_violation	batch row 0: check violation: constraint x (0 rows applied before it)
+read_quorum	cluster error: read quorum not met: 1/2 members responded
+read_quorum	cluster error: search incomplete: 2 of 3 members did not answer
+search_index_behind	cluster error: the search index is behind on b; retry, or ask at ONE
+scan_budget	resource limit: scan budget exceeded (400 rows examined)
+duplicate_key	unique violation: index x already has 7
+check_violation	check violation: constraint x of table y
+not_ready	cluster error: resyncing: this member started on an empty data directory
+-	parse error: transaction conflict: a column
+not_applied	cluster error: CAS contention: update lost to concurrent writers (not applied; safe to retry)
+not_applied	cluster error: CAS unavailable: 1 of the row's 3 replicas answered and 2 are needed; out of reach: b, c (not applied; safe to retry once a majority of the row's replicas is reachable)
+not_applied	constraint violation: the table was dropped, renamed or made again while the statement ran (not applied; safe to retry)
+not_applied	statement timeout (not applied; safe to retry: no proposal of this statement was made)
+not_applied	batch row 0: cluster error: CAS contention (not applied; safe to retry) (0 rows applied before it)
+outcome_unknown	cluster error: CAS outcome unknown: a proposal of this statement may still commit (may have been applied; do not retry blindly)
+outcome_unknown	cluster error: COMMIT outcome unknown: the partition manifest committed without a readable entry for this transaction (may have been applied; do not retry blindly)
+outcome_unknown	cluster error: write outcome unknown: an UPDATE of the same row was under way, and it cannot be told whether it has seen this write (may have been applied; do not retry blindly)
+applied	cluster error: CAS applied; replicated to 2/3 replicas (ALL not met): the update committed and reaches the remaining replicas by hinted handoff; do not retry
+partial_write	check violation: constraint "x" of table "t": failed; rows of this statement that were written before that and stay: 3
+duplicate_key	unique violation: index "x" already has 7
+check_violation	check violation: constraint "x" of table "t": failed
+transaction_conflict	transaction conflict: a row of table "t" this transaction writes was changed by another writer after the transaction began — nothing was committed; run the transaction again
+scan_budget	resource limit: scan budget exceeded (0 rows examined, at least 5 more to read): narrow the filter, add a covering index, or raise storage.scan_row_budget
+not_ready	cluster error: resyncing: this member's search index is not complete
+under_replicated	cluster error: write quorum not met: 1/2 acks — applied on 1 of 3 replicas and not rolled back; the rest receive it by hinted handoff; retry only an idempotent statement (INSERT, upsert and DELETE are; `SET n = n + 1` is not)
+outcome_unknown	cluster error: write quorum not met: 0/2 acks — no replica confirmed it, but it is hinted to the replicas that missed it and may still be applied (outcome unknown; not rolled back); retry only an idempotent statement (INSERT, upsert and DELETE are; `SET n = n + 1` is not)
+partial_write	cluster error: CAS partial outcome: earlier rows were written, then CAS unavailable (not applied; safe to retry)
+applied	cluster error: CAS applied; CAS unavailable (not applied; safe to retry)
+outcome_unknown	cluster error: COMMIT outcome unknown: CAS unavailable (not applied; safe to retry)
+under_replicated	cluster error: write quorum not met: 1/2 acks CAS unavailable (not applied; safe to retry)
+partial_write	batch row 2: cluster error: CAS unavailable (not applied; safe to retry) (2 rows applied before it)
+partial_write	constraint violation: refused (not applied; safe to retry); rows of this statement that were written before that and stay: 1
+applied	cluster error: search wait not met: the write is applied, but 1 of 3 members holding "t" confirmed it searchable within the statement timeout (2 needed): b
+applied	cluster error: search wait not met: the write is applied, but a peer reported (not applied; safe to retry)
+not_applied	cluster error: COMMIT was aborted before its decision landed (the transaction outlived the abort grace); nothing was applied — retry
+not_applied	cluster error: COMMIT was ended before its decision landed (another statement asked for a UNIQUE value that it had reserved for more than 10 seconds); nothing was applied — retry the transaction
+not_applied	cluster error: COMMIT could not prepare every partition; nothing was applied — retry the transaction

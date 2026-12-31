@@ -169,7 +169,9 @@ class RefusedPrepare(_Case):
         for n in range(skaidb._MAX_PREPARED_CACHE + 5):
             cur.execute(_insert(n), (n, TAGS, WHEN, BLOB))
         self.server.on(_insert(0), DROP)
-        cur.execute(_insert(0), (0, TAGS, WHEN, BLOB))  # lost, re-dialed, run again
+        with self.assertRaises(skaidb.OutcomeUnknown):
+            cur.execute(_insert(0), (0, TAGS, WHEN, BLOB))
+        cur.execute(_insert(1), (1, TAGS, WHEN, BLOB))  # fresh connection and cache
         self.assertEqual(self.server.connections, 2)
         self.assertEqual(self.server.prepared_open(2), 1)
         self.assertEqual(len(self.conn._prepared), 1)

@@ -212,27 +212,24 @@ connection is pooled.
 
 ## Retrying
 
-With automatic reconnect (the default) the driver retries once on its own: a
-statement whose connection fails in transit re-dials, the other members
-first, and runs again. It does not retry a second failure, a stream, or
-anything inside a transaction, and with `auto_reconnect=False` it retries
-nothing. A pattern for those cases, which takes a fresh connection per
-attempt:
+With automatic reconnect the driver can repeat a read or a lost prepare
+once. It leaves a write with a lost reply for the caller to reconcile.
+A retry loop that catches every `OperationalError` can double a write.
+Catch `OutcomeUnknown` first. For example, a read-only helper can limit
+its retries to a fixed SELECT.
 
 ```python
-def run(sql, params=None, attempts=3):
-    for i in range(attempts):
+def read_account(pool, account_id):
+    for attempt in range(3):
         with pool.connection() as conn:
             try:
-                return conn.execute(sql, params).fetchall()
+                return conn.execute("SELECT balance FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            except skaidb.OutcomeUnknown:
+                raise
             except skaidb.OperationalError:
-                if i == attempts - 1:
+                if attempt == 2:
                     raise
-                # the broken connection is discarded on exit; the next
-                # checkout dials a fresh one in the pool's order
 ```
 
-Outside a transaction every statement commits on its own, so a retried
-write — the driver's or yours — can apply twice unless the statement is
-idempotent (a plain `INSERT`, which replaces the row with the same primary
-key, an `UPDATE` to a fixed value, a `DELETE`). Prefer idempotent writes.
+For writes, check the result using your own key before deciding whether
+to retry. Even an INSERT with the same key can overwrite a later update.

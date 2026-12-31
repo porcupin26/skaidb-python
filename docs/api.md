@@ -19,7 +19,7 @@ Contents: [module globals](#module-globals) · [`connect()`](#connect) ·
 | `apilevel` | `"2.0"` | DB-API level |
 | `threadsafety` | `1` | threads may share the module, not connections |
 | `paramstyle` | `"qmark"` | `?` placeholders, positional |
-| `__version__` | e.g. `"1.6.0"` | the installed package version (read from distribution metadata; falls back to the in-module literal when running from an uninstalled checkout). Reported to the server in the Hello frame. |
+| `__version__` | e.g. `"1.7.0"` | the installed package version (read from distribution metadata; falls back to the in-module literal when running from an uninstalled checkout). Reported to the server in the Hello frame. |
 
 ## `connect()`
 
@@ -43,6 +43,7 @@ skaidb.connect(
     tls_client_key: str | None = None,
     auth_mechanism: str = "scram",
     auto_reconnect: bool = True,
+    retry_plain_inserts: bool = False,
 ) -> Connection
 ```
 
@@ -74,7 +75,8 @@ health check depends on the row.
 | `tls`, `tls_ca`, `tls_insecure`, `tls_server_name` | See [tls.md](tls.md). Any of the first three enables TLS. |
 | `tls_client_cert`, `tls_client_key` | PEM files of a client certificate to present over TLS (enables TLS). Needed for `auth_mechanism="certificate"`. Giving one without the other raises `ProgrammingError`. |
 | `auth_mechanism` | `"scram"` (default: `user`/`password`) or `"certificate"` (EXTERNAL: the client certificate's Common Name is the user; the server needs `auth.x509_enabled`). |
-| `auto_reconnect` | Default `True`. After a transport failure the next statement re-dials first, and a statement whose connection fails in transit re-dials — trying the other endpoints before the failed one — and runs once more (whole statement, prepare included; at-least-once on failover: a plain `INSERT` replaces the same row, but `SET n = n + 1`-style or sequence-keyed writes can apply twice). `False` raises `OperationalError` instead. A stream is never retried, and nothing re-dials while a [transaction](#transactions) is open. A connection found closed while it sat idle is replaced before the statement is sent, so nothing runs twice: see [broken connections](#broken-connections). |
+| `auto_reconnect` | Default `True`. Replaces a dead idle connection before sending. A lost prepare, simple read or session setting may be repeated once. Streams and open transactions are excluded. A lost write reply raises `OutcomeUnknown` by default. |
+| `retry_plain_inserts` | Default `False`. Single-writer loaders using stable keys and replacement semantics can opt into one resend of a plain INSERT VALUES, including batches. Another writer's changes can be overwritten. Triggers may fire twice. |
 
 Raises `OperationalError` when no endpoint could be connected and
 authenticated (the message lists every endpoint's failure), including
@@ -555,6 +557,7 @@ Exception
 | `Error` | base class; catch this for "anything the driver raised" |
 | `InterfaceError` | a truncated or malformed server message, an unknown value/response tag, an unexpected frame during a stream (connection marked broken) |
 | `DatabaseError` | base of the two below |
+| `OutcomeUnknown` | An `OperationalError` subclass. Catch it first. Check the write before retrying because it may already have committed. |
 | `OperationalError` | no endpoint reachable (the dial, the handshake or the `Hello` failed on each), authentication denied, mutual-auth signature mismatch, a socket error or read timeout mid-request (connection marked broken), a statement on a broken connection that may not re-dial (`auto_reconnect=False`), a connection lost inside a transaction — every statement until the transaction is ended, and its `COMMIT` — a `RowStream` whose connection was closed or re-dialed, `rollback()` inside `transaction()` |
 | `ProgrammingError` | the server rejected the statement (an `Error` frame: bad SQL, constraint violation, unknown table, …), a parameter-count mismatch, an unbindable value type, NaN/Infinity, a non-finite or oversized `Decimal`, non-string document keys, a statement on a closed connection or on a pool that is closed, any statement while a `RowStream` is open, `reconnect()` with a transaction open, an unknown `auth_mechanism` |
 | `TransactionConflict` | a server error whose message starts with `transaction conflict:` — a `COMMIT` refused because another writer changed a row the transaction writes after its `BEGIN` (standalone server >= 0.346). Nothing was applied, the transaction is over and the connection is back in autocommit, so the transaction can be run again from `BEGIN`. A `ProgrammingError` subclass, raised on every statement path (`execute()`, `commit()`, `executemany()` — where the prefix is read after the `batch row <n>: ` the server puts before a failing row's error — `stream()` and its iteration) |

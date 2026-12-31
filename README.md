@@ -85,7 +85,7 @@ skaidb.connect(
     tls=False, tls_ca=None, tls_insecure=False, tls_server_name="skaidb",
     tls_client_cert=None, tls_client_key=None,  # present a client certificate
     auth_mechanism="scram",       # or "certificate": the client cert is the login
-    auto_reconnect=True,          # re-dial + retry once after a transport failure
+    auto_reconnect=True,          # re-dial, retry only safe requests once
 ) -> skaidb.Connection
 ```
 
@@ -111,15 +111,10 @@ for an IPv6 literal use `host=`/`port=` instead). `conn.reconnect()` re-dials
 across the same seeds, re-authenticates and puts the connection's
 [session state](#session-state) back, discarding its prepared statements.
 
-**Automatic reconnect** (`auto_reconnect=True`, the default). When a node
-goes away (a rolling restart, a crash), the statement whose connection
-failed re-dials and runs once more, trying the OTHER seeds before the one
-that just failed; a connection already broken re-dials before its next
-statement. Prepared statements are re-prepared on the new connection, so
-`executemany` survives a failover too, and the new connection gets the
-[session state](#session-state) of the old one — its database, its
-consistency override, its scan budget, its search wait — before anything
-else is sent.
+**Automatic reconnect** (`auto_reconnect=True`, the default). A broken
+connection re-dials before its next statement, trying the other seeds first
+and restoring [session state](#session-state). A lost prepare can be retried
+once on a fresh connection, as can a simple read or session setting.
 
 A connection the server closed while it sat **idle** — a restart, a
 failover, an idle timeout — costs no statement at all: before a statement's
@@ -127,17 +122,25 @@ first request the driver looks at the socket (no round trip), and replaces
 a connection that is closed, reset or holds bytes nobody asked for before
 anything is written to it.
 
-The retry after a failure in transit repeats the whole statement, so one
-the old node had already applied can run twice (at-least-once on failover).
-Most writes are idempotent — a plain `INSERT` replaces the row with the same
-primary key, and `DELETE` or an `UPDATE` that sets fixed values lands the
-same row twice — but a statement that computes from the current row does
-not: `UPDATE … SET n = n + 1`, `INSERT … ON CONFLICT DO UPDATE SET n = n +
-1`, or a row keyed by a sequence. Run those with `auto_reconnect=False` (or
-make them idempotent). A stream cannot be retried mid-way, and nothing
+If a write loses its reply, the driver raises `OutcomeUnknown` (an
+`OperationalError`). By default it never repeats that write. Check what happened
+before trying again. A stream cannot be retried mid-way, and nothing
 re-dials while a [transaction](#transactions) is open — `conn.transaction()`'s
 or one begun with a `BEGIN` statement: it lives on the connection that
 failed. Pass `auto_reconnect=False` to handle `OperationalError` yourself.
+
+**Single-writer loaders only.** `skaidb.connect(retry_plain_inserts=True)`
+allows one reconnect and retry after losing the reply to a plain
+`INSERT INTO t (id, v) VALUES (?, ?)`, including prepared batches.
+This is off by default. Use stable keys, plain names, fixed values or
+parameters and replacement semantics. Keep sequences, computed values,
+`INSERT SELECT` and `ON CONFLICT` out of this path. Streams and pipelines
+do not get this option.
+
+A repeated INSERT can replace another writer's newer data. Repeating
+a DELETE could erase a new row, so DELETE stays excluded. Duplicate-key
+mode can reject your own earlier INSERT, and triggers or change streams
+may see both attempts. A failed retry cannot rule out the first write.
 
 **Certificate login.** With `auth_mechanism="certificate"` and
 `tls_client_cert` / `tls_client_key`, the TLS client certificate is the
@@ -201,7 +204,7 @@ rows = conn.execute("SELECT id FROM docs WHERE MATCH(body, 'restart')").fetchall
 A write whose wait fell short raises `ProgrammingError` with a message that
 starts `cluster error: search wait not met: the write is applied, but …` —
 the write is applied; only the wait was not met. A `SET SEARCH WAIT` lost
-with its connection is sent again on the new one, like any other statement:
+with its connection is sent again on the new one:
 it sets the same state again.
 
 A `USE` is never held up by the database it leaves: when the statement that

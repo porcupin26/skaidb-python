@@ -3,7 +3,7 @@
 A member going down during a rolling restart used to cost a whole batch job:
 a pooled connection failed with a broken pipe, the fresh dial landed on the
 same dying member, and the driver never tried the next seed. Now a
-statement whose connection fails in transit re-dials — the other endpoints
+read whose connection fails in transit re-dials — the other endpoints
 first — and runs once more.
 """
 
@@ -102,8 +102,7 @@ class Failover(unittest.TestCase):
 class PastThePreparedCache(unittest.TestCase):
     """A statement prepared beyond the cache is closed again after its one
     use. When the connection fails under it there is nothing left to close:
-    the prepared id died with the socket, and the statement is retried on a
-    fresh connection like any other."""
+    the prepared id died with the socket. Only a read can be repeated."""
 
     UPDATE = "UPDATE accounts SET balance = ? WHERE id = ?"
     INSERT = "INSERT INTO audit (id) VALUES (?)"
@@ -117,15 +116,94 @@ class PastThePreparedCache(unittest.TestCase):
         full.start()
         self.addCleanup(full.stop)
 
-    def test_a_statement_past_the_cache_fails_over_like_any_other(self):
-        self.server.on(self.UPDATE, DROP)
-        self.assertEqual(self.conn.execute(self.UPDATE, (10, 2)).rowcount, 1)
-        self.assertEqual(self.server.log, [(1, self.UPDATE), (2, self.UPDATE)])
+    def test_only_a_single_writer_loader_repeats_a_plain_insert(self):
+        conn = skaidb.connect(**_credentials(self.server), retry_plain_inserts=True)
+        self.addCleanup(conn.close)
+        self.server.on(self.INSERT, DROP)
+        conn.execute(self.INSERT, (1,))
+        self.assertEqual(self.server.statements.count(self.INSERT), 2)
+        for sql in ["DELETE FROM audit", "INSERT INTO audit (id) VALUES (nextval('s'))"]:
+            self.server.on(sql, DROP)
+            with self.assertRaises(skaidb.OutcomeUnknown):
+                conn.execute(sql)
+            self.assertEqual(self.server.statements.count(sql), 1)
+
+    def test_stopping_in_row_fallback(self):
+        stop = _f_error("server is stopping (not applied; safe to retry)")
+        unsupported = _f_error("statement cannot be prepared")
+        self.server.on(self.INSERT, unsupported, unsupported, stop, stop, prepare=True)
+        with self.assertRaises(skaidb.ProgrammingError) as caught:
+            self.conn.cursor().executemany(self.INSERT, [(1,), (2,)])
+        self.assertEqual(caught.exception.server_code, "not_applied")
+        self.assertEqual(self.server.statements, ["INSERT INTO audit (id) VALUES (1)"])
+
+    def test_stopping_and_redial_fails(self):
+        sql = "UPDATE t SET v = v + 1"
+        self.server.on(sql, _f_error("server is stopping (not applied; safe to retry)"))
+        down = skaidb.OperationalError("no endpoint")
+        with mock.patch.object(self.conn, "reconnect", side_effect=down):
+            with self.assertRaises(skaidb.ProgrammingError) as caught:
+                self.conn.execute(sql)
+        self.assertEqual(caught.exception.server_code, "not_applied")
+        self.assertIs(caught.exception.__cause__, down)
+
+    def test_stop_refusal(self):
+        stop = _f_error("server is stopping (not applied; safe to retry)")
+        sql = "UPDATE t SET v = v + 1"
+        for action, text in [(lambda: self.conn.execute(sql), sql),
+                             (lambda: self.conn.execute(self.UPDATE, (1, 2)), self.UPDATE),
+                             (lambda: self.conn.cursor().executemany(self.INSERT, [(1,), (2,)]), self.INSERT),
+                             (lambda: self.conn.stream(sql), sql)]:
+            before = len(self.server.log)
+            self.server.on(text, stop)
+            action()
+            self.assertEqual(len(self.server.log), before + 2)
+            self.assertNotEqual(self.server.log[-2][0], self.server.log[-1][0])
+        self.server.on(sql, stop, stop)
+        with self.assertRaises(skaidb.ProgrammingError) as caught:
+            self.conn.execute(sql)
+        self.assertEqual(caught.exception.server_code, "not_applied")
+        self.conn.execute("BEGIN")
+        self.server.on("COMMIT", stop)
+        with self.assertRaises(skaidb.ProgrammingError):
+            self.conn.execute("COMMIT")
+        self.assertEqual(self.server.statements.count("COMMIT"), 1)
+
+    def test_lost_write_reply_is_not_replayed(self):
+        for sql, params in [("UPDATE accounts SET balance = balance + 1", ()),
+                            (self.UPDATE, (10, 2)), ("SELECT nextval('seq')", ())]:
+            self.server.on(sql, DROP)
+            with self.assertRaisesRegex(skaidb.OutcomeUnknown, "outcome is unknown"):
+                self.conn.execute(sql, params)
+            self.assertEqual(self.server.statements.count(sql), 1)
+
+    def test_executemany_past_the_cache_is_not_replayed(self):
+        self.server.on(self.INSERT, DROP)
+        with self.assertRaisesRegex(skaidb.OutcomeUnknown, "outcome is unknown"):
+            self.conn.cursor().executemany(self.INSERT, [(1,), (2,)])
+        self.assertEqual(self.server.log, [(1, self.INSERT)])
+        self.assertEqual(self.server.connections, 1)
+
+    def test_partial_batch_is_not_an_old_server(self):
+        msg = "batch row 1: check violation: unknown opcode (1 rows applied before it)"
+        self.server.on(self.INSERT, _f_error(msg))
+        with self.assertRaisesRegex(skaidb.ProgrammingError, "1 rows applied"):
+            self.conn.cursor().executemany(self.INSERT, [(1,), (2,)])
+        self.assertEqual(self.server.log, [(1, self.INSERT)])
+
+    def test_a_read_past_the_cache_fails_over(self):
+        sql = "SELECT ? + ?"
+        self.server.on(sql, DROP)
+        self.assertEqual(self.conn.execute(sql, (10, 2)).rowcount, 1)
+        self.assertEqual(self.server.log, [(1, sql), (2, sql)])
         self.assertEqual(self.server.connections, 2)
 
-    def test_executemany_past_the_cache_fails_over_too(self):
+    def test_executemany_past_the_cache_redials_on_the_next_call(self):
         self.server.on(self.INSERT, DROP)
         cur = self.conn.cursor()
+        with self.assertRaises(skaidb.OutcomeUnknown):
+            cur.executemany(self.INSERT, [(1,), (2,)])
+        self.assertEqual(self.server.log, [(1, self.INSERT)])
         cur.executemany(self.INSERT, [(1,), (2,)])
         self.assertEqual(cur.rowcount, 1)
         self.assertEqual(self.server.log, [(1, self.INSERT), (2, self.INSERT)])

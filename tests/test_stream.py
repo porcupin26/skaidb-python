@@ -16,7 +16,7 @@ import threading
 import unittest
 
 import skaidb
-from skaidb import _Reader, _encode_value
+from skaidb import _encode_value
 
 
 # ---- fake transport -------------------------------------------------------

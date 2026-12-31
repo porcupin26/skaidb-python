@@ -29,6 +29,7 @@ import hmac
 import logging
 import random
 import select
+import re
 import socket
 import ssl
 import struct
@@ -45,7 +46,7 @@ _T = TypeVar("_T")
 # the fallback for running straight from a source checkout that was never
 # installed (tests/test_version.py keeps it equal to pyproject.toml). The
 # server records it in its `drivers` table via the Hello frame.
-_FALLBACK_VERSION = "1.6.0"
+_FALLBACK_VERSION = "1.7.0"
 
 
 def _detect_version() -> str:
@@ -71,6 +72,7 @@ __all__ = [
     "InterfaceError",
     "DatabaseError",
     "OperationalError",
+    "OutcomeUnknown",
     "ProgrammingError",
     "TransactionConflict",
     "Consistency",
@@ -108,8 +110,62 @@ class OperationalError(DatabaseError):
     """Connection / transport problem."""
 
 
+class OutcomeUnknown(OperationalError):
+    """A statement may have been applied before its reply was lost."""
+
+
 class ProgrammingError(DatabaseError):
     """A statement failed (bad SQL, constraint, etc.)."""
+
+    @property
+    def server_code(self) -> "str | None":
+        """Classifies a server reply. A code alone never authorizes replaying a write."""
+        msg = str(self)
+        if msg.startswith("batch row ") and msg.endswith(" rows applied before it)"):
+            if not msg.endswith(" (0 rows applied before it)"):
+                return "partial_write"
+            msg = _batch_row_error(msg)
+        if ("; rows of this statement that were written before that and stay: " in msg
+                or "statement had already written part of its rows" in msg):
+            return "partial_write"
+        if msg.startswith("cluster error: "):
+            msg = msg[len("cluster error: "):]
+        if msg.startswith(("CAS outcome unknown:",
+                           "COMMIT outcome unknown:",
+                           "write outcome unknown:",
+                           "write quorum not met: 0/")):
+            return "outcome_unknown"
+        if msg.startswith("CAS partial outcome:"):
+            return "partial_write"
+        if msg.startswith("write quorum not met:"):
+            return "under_replicated"
+        if msg.startswith(("CAS applied;", "search wait not met: the write is applied")):
+            return "applied"
+        if ("not applied; safe to retry" in msg
+                or (msg.startswith("COMMIT ") and "nothing was applied" in msg)):
+            return "not_applied"
+        if msg.startswith(("read quorum not met:",
+                           "search incomplete:",
+                           "the members do not have the same rows for this search yet")):
+            return "read_quorum"
+        if msg.startswith("the search index is behind"):
+            return "search_index_behind"
+        if msg.startswith(("resource limit: scan budget exceeded",
+                           "scan budget exceeded")):
+            return "scan_budget"
+        if msg.startswith("unique violation:"):
+            return "duplicate_key"
+        if msg.startswith("check violation:"):
+            return "check_violation"
+        if (msg.startswith("unsupported: search index '")
+                and msg.endswith("' is not served yet: this member is confirming at start-up whether it is resyncing — retry shortly")):
+            return "not_ready"
+        if msg.startswith(("resyncing:",
+                           "not ready:")):
+            return "not_ready"
+        if msg.startswith("transaction conflict:"):
+            return "transaction_conflict"
+        return None
 
 
 class TransactionConflict(ProgrammingError):
@@ -587,6 +643,33 @@ def _strip_keyword(text: str, word: str) -> "str | None":
 _SESSION_WORDS = frozenset(("USE", "SET", "BEGIN", "COMMIT", "ROLLBACK"))
 
 
+def _resend_safe(sql, what):
+    if ";" in sql[_statement_start(sql):].rstrip().rstrip(";"):
+        return False
+    if what is not None:
+        return what in ("use", "consistency", "scan_budget", "search_wait", "begin")
+    text = sql.strip().rstrip(";").lower()
+    if "nextval" in text or "setval" in text:
+        return False
+    if _first_keyword(sql) in ("select", "show", "describe", "desc", "explain", "values"):
+        return True
+    return bool(re.fullmatch(r"alter\s+cluster\s+set\s+role\s+format\s+[0-9]+\s+dry\s+run\s*", text))
+
+
+def _plain_insert(sql):
+    """Conservative loader subset: bare names and literal or bound VALUES."""
+    text = sql.strip().lower()
+    if text.endswith(";"):
+        text = text[:-1]
+    if any(token in text for token in (";", "--", "/*", "nextval", "setval")):
+        return False
+    head = re.match(r"insert\s+into\s+[\w.]+\s*(?:\([\w,\s]+\)\s*)?values\s*(?=\()", text)
+    if not head:
+        return False
+    values = re.sub(r"'[^']*'", "?", text[head.end():])
+    return bool(re.fullmatch(r"(?:[0-9.,?$()+\s-]|true|false|null)+", values))
+
+
 def _session_statement(sql: str) -> "tuple[str, str | None] | None":
     """What `sql` does to the state of its session, when it is exactly one
     statement that the driver notes — a session's state lives on the
@@ -739,7 +822,9 @@ class Connection:
         auto_reconnect=True,
         auth_mechanism="scram",
         observer=None,
+        retry_plain_inserts=False,
     ):
+        self._retry_plain_inserts = retry_plain_inserts
         self._observer = observer
         self._consistency = Consistency.resolve(consistency)
         # Re-dial transparently after a transport failure (see `_run`).
@@ -966,7 +1051,7 @@ class Connection:
         if spans is None:
             spans = self.__dict__.setdefault("_spans", threading.local())
         if not hasattr(spans, "stating"):
-            spans.stating, spans.unrestored = None, False
+            spans.stating, spans.unrestored, spans.executions = None, False, 0
         return spans
 
     def _use_database(self, db: str) -> None:
@@ -979,8 +1064,8 @@ class Connection:
         """Re-dial (failing over across endpoints), re-authenticate and
         enter the session's database again, discarding any per-connection
         prepared statements. With ``auto_reconnect`` the connection calls
-        this itself, before a statement on a broken connection and after one
-        whose connection failed in transit.
+        this itself, before a statement on a broken connection or to repeat
+        an eligible statement after a transport failure.
 
         Refused with ``ProgrammingError`` while :meth:`transaction` has its
         transaction open: the transaction lives on the socket it began on,
@@ -1176,40 +1261,48 @@ class Connection:
             span.stating = outer
             span.unrestored = False
 
+    def _retry_stop(self, error, pinned, retried):
+        # Only this exact pre-dispatch refusal authorizes replay. A general
+        # not_applied code or a wrapped error is not enough.
+        if str(error) != "server is stopping (not applied; safe to retry)":
+            return False
+        self._mark_broken()
+        if pinned or retried or not self._auto_reconnect or self.closed:
+            return False
+        try:
+            self.reconnect()
+        except Error as cause:
+            raise error from cause
+        return True
+
     def _run(self, sql, fn):
-        """Run the statement `sql`, which `fn` sends; if its connection
-        fails in transit, re-dial (walking the other endpoints first) and
-        run it once more.
-
-        The retry repeats the WHOLE statement — prepare included, since
-        prepared ids die with the connection — and happens at most once. A
-        statement the old node had already applied can therefore run twice
-        (at-least-once on failover, as in the Rust driver); an INSERT on an
-        existing primary key then fails instead of duplicating. Pass
-        ``auto_reconnect=False`` to :func:`connect` to surface the failure
-        instead.
-
-        Inside :meth:`transaction` the failure always surfaces: on a fresh
-        connection the statement would run outside the transaction and
-        commit on its own."""
+        """Retry a lost PREPARE, a read or an opted-in loader INSERT once."""
         with self._statement(sql) as what:
             if self._lost_before(what):
                 return ("ddl", 0, None)  # ROLLBACK, answered here
-            try:
-                return fn()
-            except OperationalError as e:
-                if self._in_transaction():
-                    if self._broken and self._lost_under(what, e):
-                        return ("ddl", 0, None)
-                    raise
-                if (
-                    not (self._auto_reconnect and self._broken)
-                    or self.closed
-                    or self._streaming
-                ):
-                    raise
-                self.reconnect()
-                return fn()
+            span = self._span()
+            for attempt in range(2):
+                before = span.executions
+                pinned = self._in_transaction()
+                try:
+                    return fn()
+                except ProgrammingError as e:
+                    if not self._retry_stop(e, pinned, attempt):
+                        raise
+                except OperationalError as e:
+                    if self._in_transaction():
+                        if self._broken and self._lost_under(what, e):
+                            return ("ddl", 0, None)
+                        raise
+                    if not self._broken or isinstance(e, OutcomeUnknown):
+                        raise
+                    if (span.executions != before and not _resend_safe(sql, what)
+                            and (attempt or not self._auto_reconnect
+                                 or not self._retry_plain_inserts or not _plain_insert(sql))):
+                        raise OutcomeUnknown(f"connection lost: the outcome is unknown ({e})") from e
+                    if attempt or not self._auto_reconnect or self.closed or self._streaming:
+                        raise
+                    self.reconnect()
 
     def _in_transaction(self) -> bool:
         """Whether a transaction is open on this connection, as far as the
@@ -1254,7 +1347,7 @@ class Connection:
         (`_lost_before`)."""
         if what == "commit":
             self._txn_noted = False
-            raise OperationalError(f"{_LOST_UNDER_COMMIT} ({error})") from error
+            raise OutcomeUnknown(f"{_LOST_UNDER_COMMIT} ({error})") from error
         if what == "rollback":
             self._txn_noted = False
             return True
@@ -1360,6 +1453,10 @@ class Connection:
             # racing a stream on another thread is ordered.
             if self._streaming:
                 raise ProgrammingError(_BUSY_STREAMING)
+            # Count before sending: a failed send can still reach the server.
+            # Nested execute calls in the old-server batch fallback count too.
+            if req[0] in (_OP_QUERY, _OP_EXECUTE, _OP_EXECUTE_BATCH):
+                self._span().executions += 1
             frame = self._exchange(req)
         if self._observer is not None:
             self._observer._round_trip(self, time.monotonic() - started)
@@ -1634,12 +1731,19 @@ class Connection:
         with self._statement(sql) as what:
             if self._lost_before(what):
                 return RowStream(self, [], 0, done=True)  # ROLLBACK, answered here
-            try:
-                return self._stream(sql, req, bool(params))
-            except OperationalError as e:
-                if self._in_transaction() and self._broken and self._lost_under(what, e):
-                    return RowStream(self, [], 0, done=True)
-                raise
+            pinned = self._in_transaction()
+            for attempt in range(2):
+                try:
+                    return self._stream(sql, req, bool(params))
+                except ProgrammingError as e:
+                    if not self._retry_stop(e, pinned, attempt):
+                        raise
+                except OperationalError as e:
+                    if pinned and self._broken and self._lost_under(what, e):
+                        return RowStream(self, [], 0, done=True)
+                    if self._broken and not pinned and not _resend_safe(sql, what):
+                        raise OutcomeUnknown(f"connection lost: the outcome is unknown ({e})") from e
+                    raise
 
     def _stream(self, sql: str, req: bytes, parameterised: bool) -> "RowStream":
         """Send the stream request `req` for `sql` and make the
@@ -2219,15 +2323,15 @@ class Cursor:
         if not rows:
             self.rowcount = 0
             return
-        if _session_statement(sql) is not None:
-            # Session and transaction control is never prepared: one
-            # statement per row, each handled as `execute` handles it.
+        # Keep the per-row fallback outside the batch retry. Each execute
+        # owns its retry and earlier rows may already have committed.
+        if _session_statement(sql) is not None or not self.connection._run(
+            sql, lambda: self._executemany_once(sql, rows)
+        ):
             self._executemany_loop(sql, rows)
-        else:
-            self.connection._run(sql, lambda: self._executemany_once(sql, rows))
         self.connection._note_statement(sql)
 
-    def _executemany_once(self, sql: str, rows: "list[list[Any]]") -> None:
+    def _executemany_once(self, sql: str, rows: "list[list[Any]]") -> bool:
         # One round-trip for the whole batch via the ExecuteBatch wire op
         # (prepare once, ship every param row in a single frame). Falls back
         # to the per-row loop for unpreparable statements and for servers
@@ -2235,8 +2339,7 @@ class Cursor:
         try:
             stmt_id, nparams, cached = self.connection._prepare(sql)
         except _Unpreparable:
-            self._executemany_loop(sql, rows)
-            return
+            return False
         try:
             for i, params in enumerate(rows):
                 if len(params) != nparams:
@@ -2247,9 +2350,9 @@ class Cursor:
                 stmt_id, rows, self._consistency
             )
         except ProgrammingError as e:
-            if "unknown opcode" in str(e):  # pre-batch server
-                self._executemany_loop(sql, rows)
-                return
+            if str(e).startswith(("unknown opcode", "protocol error: unknown opcode",
+                                  "protocol error: malformed message: unknown opcode")):
+                return False
             raise
         finally:
             if not cached:
@@ -2258,6 +2361,7 @@ class Cursor:
         self._rows = []
         self._pos = 0
         self.rowcount = a if kind == "mutation" else -1
+        return True
 
     def _executemany_loop(self, sql: str, rows: "list[Sequence[Any]]") -> None:
         total = 0
@@ -2364,8 +2468,13 @@ def connect(
     tls_client_key: Optional[str] = None,
     auth_mechanism: str = "scram",
     auto_reconnect: bool = True,
+    retry_plain_inserts: bool = False,
 ) -> Connection:
     """Open a connection to skaidb and run the SCRAM handshake.
+
+    ``retry_plain_inserts=True`` opts a single-writer loader into one replay
+    of a lost INSERT VALUES (including batches). Use only with stable keys,
+    replacement semantics and no side effects. Disabled by default.
 
     ``seeds`` is an optional list of ``"host"`` / ``"host:port"`` endpoints
     tried (in randomized order) until one connects — skaidb is leaderless, so
@@ -2381,10 +2490,9 @@ def connect(
     statement timeout without also slowing dial failures).
 
     ``auto_reconnect`` (default True): after a transport failure the next
-    statement re-dials first, and a statement whose connection fails in
-    transit is retried once on a fresh connection — the other endpoints are
-    tried before the one that failed (see :meth:`Connection._run` for the
-    at-least-once caveat). ``auth_mechanism="certificate"`` authenticates with
+    statement re-dials first. Only safe requests are retried once in transit.
+    A write whose reply was lost raises :class:`OutcomeUnknown`.
+    ``auth_mechanism="certificate"`` authenticates with
     the TLS client certificate given by ``tls_client_cert`` / ``tls_client_key``
     (its Common Name is the user; the server needs ``auth.x509_enabled``).
     """
@@ -2392,7 +2500,7 @@ def connect(
     _, dial = _dialer(
         host, port, seeds, user, password, consistency, timeout, database,
         connect_timeout, read_timeout, tls, tls_ca, tls_insecure, tls_server_name,
-        tls_client_cert, tls_client_key, auth_mechanism, auto_reconnect,
+        tls_client_cert, tls_client_key, auth_mechanism, auto_reconnect, retry_plain_inserts,
     )
     return dial(endpoints)
 
@@ -2416,6 +2524,7 @@ def _dialer(
     tls_client_key: Optional[str] = None,
     auth_mechanism: str = "scram",
     auto_reconnect: bool = True,
+    retry_plain_inserts: bool = False,
 ):
     """The configured endpoints (in the order given) and a function that
     dials a :class:`Connection` across an explicit endpoint order with
@@ -2439,6 +2548,7 @@ def _dialer(
             auto_reconnect=auto_reconnect if reconnect is None else reconnect,
             auth_mechanism=auth_mechanism,
             observer=observer,
+            retry_plain_inserts=retry_plain_inserts,
         )
 
     return endpoints, dial
@@ -2485,7 +2595,7 @@ _READ_KEYWORDS = frozenset(
 )
 
 
-def _is_write(sql: str) -> bool:
+def _statement_start(sql: str) -> int:
     i, n = 0, len(sql)
     while i < n:
         if sql[i].isspace() or sql[i] == "(":
@@ -2498,10 +2608,19 @@ def _is_write(sql: str) -> bool:
             i = n if j < 0 else j + 2
         else:
             break
+    return i
+
+
+def _first_keyword(sql: str) -> str:
+    i, n = _statement_start(sql), len(sql)
     j = i
     while j < n and (sql[j].isalpha() or sql[j] == "_"):
         j += 1
-    return sql[i:j].lower() not in _READ_KEYWORDS
+    return sql[i:j].lower()
+
+
+def _is_write(sql: str) -> bool:
+    return _first_keyword(sql) not in _READ_KEYWORDS
 
 
 def _member_fault(e: BaseException) -> bool:

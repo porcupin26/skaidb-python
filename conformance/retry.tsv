@@ -1,0 +1,49 @@
+retry	SELECT 1
+retry	(SELECT a FROM t)
+retry	-- c\nSHOW TABLES
+retry	/* x */ EXPLAIN SELECT 1
+retry	EXPLAIN ANALYZE SELECT * FROM t
+retry	DESCRIBE t
+retry	VALUES (1)
+retry	USE app
+retry	SET CONSISTENCY ALL
+retry	SET SCAN BUDGET ROWS 10
+retry	SET SEARCH WAIT ON
+retry	set search wait default;
+retry	BEGIN
+retry	BEGIN ATOMIC
+retry	ALTER CLUSTER SET ROLE FORMAT 2 DRY RUN
+retry	  alter  cluster set role format 2\n dry run ;
+loader	INSERT INTO t VALUES (1)
+once	UPDATE t SET n = n + 1
+once	DELETE FROM t
+once	CREATE TABLE t (id INT PRIMARY KEY)
+once	CALL p()
+once	WITH g AS (SELECT id FROM t) DELETE FROM t WHERE id IN (SELECT id FROM g)
+once	SELECT nextval('s')
+once	select SETVAL('s', 5)
+once	COMMIT
+once	ROLLBACK
+once	GRANT SELECT ON t TO u
+once	ALTER CLUSTER SET ROLE FORMAT 2
+once	ALTER CLUSTER SET ROLE FORMAT 2 DRY RUN; DROP TABLE t
+once	-- only a comment
+once	<empty>
+retry	/* tag; */ (SELECT 1)
+retry	DESC t
+retry	/*a*/-- tag\n( SELECT 2 )
+loader	INSERT INTO t (id,v) VALUES (?, ?)
+loader	insert into app.t (id,v) values (1, 'one'), (2, 'two');
+once	INSERT INTO t VALUES (nextval('s'))
+once	INSERT INTO t SELECT id FROM s
+once	INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING
+once	INSERT INTO t VALUES (1); DELETE FROM t
+once	INSERT INTO t VALUES ((SELECT MAX(id) FROM t))
+once	INSERT INTO t VALUES (now())
+once	/* SELECT */ UPDATE t SET n=2
+once	/* incomplete SELECT
+once	SELECT 1; DELETE FROM t
+once	INSERT INTO t (id) SELECT 1
+once	INSERT INTO t (id) VALUES (1) RETURNING nextval('s')
+once	INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n=n+1
+loader	INSERT INTO t (id, name) VALUES (1, 'a''b')

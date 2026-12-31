@@ -6,6 +6,28 @@ All notable changes to the skaidb Python driver. The format follows
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-31
+
+- On a server's explicit shutdown refusal, reconnect and retry the
+  refused statement once, including a write. Open transactions stay on
+  their original connection. A lost reply gives no such assurance.
+  If reconnect fails, the refusal keeps its code. In a row-by-row batch, earlier rows can stand. Only the current row can retry.
+
+- `not_applied` means the server says it is safe to try again.
+  `under_replicated` means at least one replica accepted the write but
+  too few answered. Repeating a counter update can count it twice.
+  `partial_write` means earlier rows or batch entries may stand.
+- **DO NOT REPEAT A WRITE AFTER A LOST REPLY.** In Python,
+  `OutcomeUnknown` is an `OperationalError`. If your handler catches
+  `OperationalError` and runs the statement again, your code can now
+  double the write. Catch `OutcomeUnknown` first and read the row back
+  using your own key before deciding what to do.
+- Python `connect(retry_plain_inserts=True)` opts a single-writer loader
+  into one retry of a plain INSERT after a lost reply. Off by default.
+
+- `ProgrammingError.server_code` distinguishes uncertain and partial writes, refused reads and constraint failures without changing the server message.
+- If a write loses its reply, automatic reconnect now raises `OutcomeUnknown` and leaves the next statement to reconnect. A batch error mentioning “unknown opcode” no longer repeats applied rows.
+
 ## [1.6.0] - 2026-12-07
 
 ### Added

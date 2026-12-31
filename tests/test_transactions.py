@@ -1212,9 +1212,11 @@ class HandWritten(_Case):
                 conn.execute("BEGIN")
                 conn.execute(ROW % 1)
                 send(conn, end)
-                # Outside a transaction a lost connection is replaced, and
-                # the statement runs.
+                # A lost write outside a transaction is uncertain. The next
+                # call re-dials and runs on its own.
                 server.on(DEBIT, DROP)
+                with self.assertRaises(skaidb.OutcomeUnknown):
+                    conn.execute(DEBIT)
                 self.assertEqual(conn.execute(DEBIT).rowcount, 1)
                 self.assertEqual(server.log[-2:], [(1, DEBIT), (2, DEBIT)])
 
@@ -1238,6 +1240,8 @@ class HandWritten(_Case):
                     with self.assertRaises(skaidb.ProgrammingError):
                         send(conn, end)
                     server.on(DEBIT, DROP)
+                    with self.assertRaises(skaidb.OutcomeUnknown):
+                        conn.execute(DEBIT)
                     self.assertEqual(conn.execute(DEBIT).rowcount, 1)
                     self.assertEqual(server.connections, 2)
 
@@ -1246,6 +1250,8 @@ class HandWritten(_Case):
         with self.assertRaises(skaidb.ProgrammingError):
             self.conn.execute("BEGIN")
         self.server.on(DEBIT, DROP)
+        with self.assertRaises(skaidb.OutcomeUnknown):
+            self.conn.execute(DEBIT)
         self.assertEqual(self.conn.execute(DEBIT).rowcount, 1)
         self.assertEqual(self.server.connections, 2)
 
@@ -1332,6 +1338,8 @@ class HandWritten(_Case):
         # The transaction is over: the statement commits on its own.
         self.assertEqual(self.conn.execute("SELECT 1").fetchall(), [(1,)])
         self.server.on(DEBIT, DROP)
+        with self.assertRaises(skaidb.OutcomeUnknown):
+            self.conn.execute(DEBIT)
         self.assertEqual(self.conn.execute(DEBIT).rowcount, 1, "still noted open")
 
     def test_without_automatic_reconnect_the_same_holds(self):
@@ -1359,6 +1367,8 @@ class HandWritten(_Case):
         self.conn.transaction(lambda conn: conn.execute(DEBIT))
         self.assertFalse(self.conn._txn_noted)
         self.server.on(DEBIT, DROP)
+        with self.assertRaises(skaidb.OutcomeUnknown):
+            self.conn.execute(DEBIT)
         self.assertEqual(self.conn.execute(DEBIT).rowcount, 1, "left noted open by the helper")
         self.assertEqual(self.server.connections, 2)
         # And a body that fails, or loses its connection, leaves none behind.
